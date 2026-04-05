@@ -1,0 +1,64 @@
+# =====================================================================================
+# TEST TEMPLATE: Notebook Integration Tests
+# =====================================================================================
+# This step uploads unit/integration test files from integration_tests/notebooks/
+# to the metadata lakehouse (Files/integration_tests/) and executes NB_Integration_Tests.
+#
+# NB_Integration_Tests notebook:
+#   - Loads test_*.py files from Files/integration_tests/
+#   - Instantiates all unittest.TestCase classes found in those files
+#   - Runs tests with detailed pass/fail reporting
+#   - Raises an exception if any tests fail (which fails this pipeline step)
+#
+# Test files are split into parallel batches for faster execution.
+# Expected duration: ~15 minutes with adequate Fabric capacity (4 parallel batches).
+#
+# Authentication: Uses OIDC (Workload Identity Federation) - no secrets required.
+# =====================================================================================
+
+parameters:
+- name: ENVIRONMENT
+  type: string
+- name: SERVICE_CONNECTION_NAME
+  type: string
+- name: WORKSPACE_GIT_FOLDER_NAME
+  type: string
+- name: SKIP_ID_REPLACEMENTS
+  type: boolean
+  default: false
+
+steps:
+- checkout: self
+
+- task: DownloadPipelineArtifact@2
+  displayName: Download ID Mappings
+  condition: and(succeeded(), eq(${{ parameters.SKIP_ID_REPLACEMENTS }}, false))
+  inputs:
+    artifact: id-mappings-${{ parameters.ENVIRONMENT }}
+    path: $(Build.SourcesDirectory)/id-mappings/
+
+- task: PowerShell@2
+  name: ApplyIdReplacements
+  displayName: 'Apply ID Replacements'
+  condition: and(succeeded(), eq(${{ parameters.SKIP_ID_REPLACEMENTS }}, false))
+  inputs:
+    filePath: '$(Build.SourcesDirectory)/automation_scripts/Apply-IdReplacements.ps1'
+    arguments: >-
+      -MappingsFilePath "$(Build.SourcesDirectory)/id-mappings/mappings.json"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+    pwsh: true
+
+- task: AzurePowerShell@5
+  name: RunIntegrationTests
+  displayName: 'Upload Test Files and Run NB_Integration_Tests'
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Run-NotebookTests.ps1'
+    ScriptArguments: >
+      -SourceDirectory "$(Build.SourcesDirectory)"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -TestFilesPath "integration_tests/notebooks"
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true

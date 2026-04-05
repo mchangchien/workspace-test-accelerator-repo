@@ -1,0 +1,39 @@
+# Copilot Customization Validation
+#
+# Runs lightweight validation for Copilot customization references to prevent
+# broken links/search patterns in instructions, prompts, and skills docs.
+
+name: copilot-customization-validation
+
+on:
+  pull_request:
+    paths:
+      - '.github/copilot-instructions.md'
+      - '.github/instructions/**'
+      - '.github/prompts/**'
+      - '.github/skills/**'
+      - 'docs/How_AI_Is_Embedded.md'
+      - 'scripts/validate_skill_links.py'
+      - '.github/workflows/copilot_customization_validation.yml'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-copilot-customization:
+    name: Validate Copilot Customization References
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate links and search patterns
+        run: python scripts/validate_skill_links.py

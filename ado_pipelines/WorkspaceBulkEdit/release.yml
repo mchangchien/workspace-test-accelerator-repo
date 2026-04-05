@@ -1,0 +1,265 @@
+trigger:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    - workspaces/Bulk*/*.csv
+
+variables:
+- group: fabric_settings
+
+#pool:
+#  name: Default
+
+jobs:
+- job: BulkEditWorkspaces
+  steps:
+  - checkout: self
+    fetchDepth: 0 
+
+  - pwsh: |
+      # Add comments to all PowerShell code below
+
+      # Get the list of changed files between the current commit and the previous one
+      $paths = git diff-tree --no-commit-id --name-only $(Build.SourceVersion) -r
+      # Check if $paths is a single string (single changed file) or an array
+      if ($paths.GetType().Name -eq "String") {
+        # Format as a JSON array if it's a single string
+        $updated_files = '["' + $paths + '"]' 
+      }
+      else {
+        # Filter paths to include only CSV files under workspaces/Bulk*
+        $updated_files = $paths -like "workspaces/Bulk*.csv"
+        # Convert the filtered paths to a compressed JSON string
+        $updated_files = $updated_files | ConvertTo-Json -Compress
+      }
+      
+      # Output the JSON string of updated files
+      Write-Host $updated_files
+
+      # Ensure $updated_files is a JSON array string
+      if (!$updated_files.Contains("[")) {
+        $updated_files = '[' + $updated_files + ']'
+        
+      }
+
+      # Output the potentially modified JSON string
+      Write-Host $updated_files
+
+      # Filter for files related to bulk workspace creation
+      $create_workspace_file = $updated_files | ConvertFrom-Json | where { $_ -like "*/BulkCreate/*"}
+
+      # Filter for files related to bulk workspace deletion
+      $delete_workspace_file = $updated_files | ConvertFrom-Json | where { $_ -like "*/BulkDelete/*"}
+
+      # Set Azure DevOps pipeline variables for create and delete file paths
+      Write-Host "##vso[task.setvariable variable=CreateWorkspaceFile]$create_workspace_file"
+      Write-Host "##vso[task.setvariable variable=DeleteWorkspaceFile]$delete_workspace_file"
+    displayName: 'Get updated file paths'
+    name: updated_file_paths
+
+  # Uncomment if using self hosted runner
+  #- task: Bash@3
+  #  inputs:
+  #    targetType: 'inline'
+  #    script: |
+  #      sudo apt-get update -y
+  #      # Azure CLI
+  #      curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+  #
+  #      ### Powershell
+  #      # Install pre-requisite packages.
+  #      sudo apt-get install -y wget
+  #
+  #      # Download the PowerShell package file
+  #      wget https://github.com/PowerShell/PowerShell/releases/download/v7.4.2/powershell_7.4.2-1.deb_amd64.deb
+  #
+  #      ###################################
+  #      # Install the PowerShell package
+  #      sudo dpkg -i powershell_7.4.2-1.deb_amd64.deb
+  #
+  #      # Resolve missing dependencies and finish the install (if necessary)
+  #      sudo apt-get install -f
+  #
+  #      # Delete the downloaded package file
+  #      rm powershell_7.4.2-1.deb_amd64.deb
+  #
+  #      Install-Module -Name SqlServer -Force 
+  #  displayName: 'Install Software'
+
+  - task: AzurePowerShell@5
+    condition: ne(variables.CreateWorkspaceFile, '')
+    name: CreateNewWorkspaces
+    displayName: CreateNewWorkspaces
+    inputs:
+      azureSubscription: $(SERVICE_CONNECTION_NAME)
+      ScriptType: InlineScript
+      azurePowerShellVersion: 'LatestVersion'
+      pwsh: true 
+      Inline: |
+        # Define the URL for creating new workspaces
+        $new_workspace_url = "https://api.fabric.microsoft.com/v1/workspaces"
+        # Get the access token for authentication
+        $access_token = ConvertFrom-SecureString -SecureString (Get-AzAccessToken -AsSecureString -ResourceURL 'https://api.fabric.microsoft.com/').Token -AsPlainText
+        # Set the authorization header
+        $headers = @{
+              Authorization = "Bearer $access_token"
+              'Content-Type' = "application/json"
+        }    
+
+        # Import the CSV file containing the workspaces to be created
+        $workspaces_to_create = Import-Csv $(CreateWorkspaceFile) -Delimiter "," 
+
+        # Loop through each workspace in the CSV file
+        foreach ($workspace in $workspaces_to_create) {
+          Write-Output "Creating workspace for $EntraName"
+          
+          # Extract workspace properties from the CSV file
+          $EntraId = $workspace.EntraID
+          $EntraType = $workspace.EntraType
+          $EntraName = $workspace.EntraName
+          $WorkspaceRole = $workspace.WorkspaceAccess
+          $displayName = 'fw_' + $EntraName.split('@')[0]
+          $description = "Workspace for $EntraType, $EntraName"
+          $workspace_id = $workspace.WorkspaceId
+
+          # Define the body of the request to create a new workspace
+          $body = @{
+              displayName = $displayName
+              capacityId = $workspace.CapacityId
+              description = $description
+          } | ConvertTo-Json
+
+          try {
+            # Send the request to create a new workspace
+            $response = Invoke-RestMethod -Method 'POST' -Uri $new_workspace_url -Headers $headers -Body $body
+            $workspace_id = $response.id
+
+          } 
+          catch  {
+            # Handle errors that occur during workspace creation
+            $error_message = $_ 
+            $error_message_object = $error_message | ConvertFrom-Json
+            $error_code = $error_message_object.errorCode
+            if ($error_code -eq "WorkspaceNameAlreadyExists") {
+              # if workspace already exists
+              Write-Output "Workspace, $displayName, already exists"
+
+              # get workspace id
+              $get_workspaces_url = "https://api.fabric.microsoft.com/v1/workspaces?roles=Admin"
+              $response = Invoke-RestMethod -Method 'GET' -Uri $get_workspaces_url -Headers $headers
+              $workspace_details = $response.value | Where-Object { $_.displayName -eq "$displayName"}
+              $workspace_id = $workspace_details.id
+            }
+            else {
+              # if any other error message, throw error
+              throw $error_message
+            }
+          }
+          # assign listed user/group with access to workspace
+          try {
+            Write-Output "Assigning access to workspace for $EntraName"
+            $body = '{"principal": {"id": "'+$EntraId+'", "type": "'+$EntraType+'" }, "role": "'+$WorkspaceRole+'" }'
+            $api_url = "https://api.fabric.microsoft.com/v1/workspaces/$workspace_id/roleAssignments"
+            Write-Output $api_url
+            Write-Output $body
+            Invoke-WebRequest -Method 'POST' -Uri $api_url -Headers $headers -Body $body
+          }
+          catch  {
+            # Handle errors that occur during role assignment
+            $error_message = $_ 
+            $error_message_object = $error_message | ConvertFrom-Json
+            $error_code = $error_message_object.errorCode
+            Write-Output $error_code
+            if ($error_code -eq "PrincipalAlreadyHasWorkspaceRolePermissions") {
+              # if principal already exists
+              Write-Output "Principal, $EntraName, already Has $WorkspaceRole on Workspace $displayName"
+            }
+            else {
+              # if any other error message, throw error
+              throw $error_message
+            }
+          }
+          # assign global admin
+          try {
+            Write-Output "Assigning access to workspace for Admin Group"
+            $body = '{"principal": {"id": "'+"$(ADMIN_GROUP_ENTRA_ID)"+'", "type": "Group" }, "role": "Admin" }'
+            $api_url = "https://api.fabric.microsoft.com/v1/workspaces/$workspace_id/roleAssignments"
+            Invoke-WebRequest -Method 'POST' -Uri $api_url -Headers $headers -Body $body
+          }
+          catch  {
+            # Handle errors that occur during role assignment
+            $error_message = $_ 
+            $error_message_object = $error_message | ConvertFrom-Json
+            $error_code = $error_message_object.errorCode
+            Write-Output $error_code
+            if ($error_code -eq "PrincipalAlreadyHasWorkspaceRolePermissions") {
+              # if principal already exists
+              Write-Output "Admin Group already has $WorkspaceRole on workspace $displayName"
+            }
+            else {
+              # if any other error message, throw error
+              throw $error_message
+            }
+          }
+          
+        }
+
+  - task: AzurePowerShell@5
+    condition: ne(variables.DeleteWorkspaceFile, '')
+    name: DeleteWorkspaces
+    displayName: DeleteWorkspaces
+    inputs:
+      azureSubscription: $(ServiceConnection)
+      ScriptType: InlineScript
+      azurePowerShellVersion: 'LatestVersion'
+      pwsh: true 
+      Inline: |
+        # Get the access token for authentication
+        $access_token = ConvertFrom-SecureString -SecureString (Get-AzAccessToken -AsSecureString -ResourceURL 'https://api.fabric.microsoft.com/').Token -AsPlainText
+        # Set the authorization header
+        $headers = @{
+              Authorization = "Bearer $access_token"
+              'Content-Type' = "application/json"
+        }    
+
+        # Import the CSV file containing the workspaces to be deleted
+        $workspaces_to_delete = Import-Csv $(DeleteWorkspaceFile) -Delimiter "," 
+
+        # Loop through each workspace in the CSV file
+        foreach ($workspace in $workspaces_to_delete) {
+          $WorkspaceId = $workspace.WorkspaceID
+          $WorkspaceName = $workspace.WorkspaceName
+          Write-Output "Validating inputs to delete workspace, $WorkspaceName" 
+
+          # Define the API URL for the workspace
+          $api_url = "https://api.fabric.microsoft.com/v1/workspaces/$WorkspaceId"
+
+          try {
+            # Check if the workspace exists and get its details
+            $response = Invoke-WebRequest -Method 'GET' -Uri $api_url -Headers $headers
+
+            $content = $response.Content | ConvertFrom-Json
+            $displayName = $content.displayName
+
+            # Validate that the workspace name matches
+            if ($displayName -ne $WorkspaceName){
+                throw "The listed Workspace Name, $WorkspaceName, does not match the $displayName in Fabric for workspace Id, $WorkspaceId"
+            }
+
+            Write-Output "Deleting workspace, $WorkspaceName"
+            # Send the request to delete the workspace
+            $response = Invoke-WebRequest -Method 'DELETE' -Uri $api_url -Headers $headers
+          
+          }
+          catch {
+            # Handle errors that occur during workspace deletion
+            Write-Output "Service principal does not have access to the workspace with id of $WorkspaceId or the workspace is already deleted"
+          }
+          
+
+
+          
+        }
+

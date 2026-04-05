@@ -1,0 +1,52 @@
+parameters:
+- name: ENVIRONMENT
+  type: string
+- name: SERVICE_CONNECTION_NAME
+  type: string
+- name: UPDATED_FILE_PATHS
+  type: string
+
+steps:
+- checkout: self
+  fetchDepth: 0 
+
+# Uncomment if using self hosted runner
+#- task: Bash@3
+#  inputs:
+#    targetType: 'inline'
+#    script: |
+#      sudo apt-get update -y
+#      # Azure CLI
+#      curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+#
+#      ### Powershell
+#      # Install pre-requisite packages.
+#      sudo apt-get install -y wget
+#
+#      # Download the PowerShell package file
+#      wget https://github.com/PowerShell/PowerShell/releases/download/v7.4.2/powershell_7.4.2-1.deb_amd64.deb
+#
+#      ###################################
+#      # Install the PowerShell package
+#      sudo dpkg -i powershell_7.4.2-1.deb_amd64.deb
+#
+#      # Resolve missing dependencies and finish the install (if necessary)
+#      sudo apt-get install -f
+#
+#      # Delete the downloaded package file
+#      rm powershell_7.4.2-1.deb_amd64.deb
+#
+#      Install-Module -Name SqlServer -Force 
+#  displayName: 'Install Software'
+
+- task: AzurePowerShell@5
+  name: CreateNewWorkspace
+  displayName: CreateNewWorkspace
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-Workspaces.ps1'
+    ScriptArguments: >-
+      -UpdatedFilePaths '${{ parameters.UPDATED_FILE_PATHS }}'
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true

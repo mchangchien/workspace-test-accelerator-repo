@@ -1,0 +1,92 @@
+# =====================================================================================
+# TEST TEMPLATE: Pipeline Integration Tests
+# =====================================================================================
+# Tests the file ingestion pipelines end-to-end via Fabric REST API.
+# Uses NEGATIVE Table_IDs (-99999) to ensure test data can never be confused with real data.
+# Uploads test files to OneLake, runs the actual pipeline, validates results.
+# All test metadata, logs, and files are cleaned up after each test.
+#
+# Prerequisites:
+#   - Warehouse and stored procedures have been deployed
+#   - Pipelines have been deployed to the workspace
+#   - Service principal has Fabric API access and SQL access
+#
+# Authentication: Uses OIDC (Workload Identity Federation) - no secrets required.
+# =====================================================================================
+
+parameters:
+- name: ENVIRONMENT
+  type: string
+- name: SERVICE_CONNECTION_NAME
+  type: string
+- name: WORKSPACE_GIT_FOLDER_NAME
+  type: string
+- name: SKIP_ID_REPLACEMENTS
+  type: boolean
+  default: false
+
+steps:
+- checkout: self
+
+- task: DownloadPipelineArtifact@2
+  displayName: Download ID Mappings
+  condition: and(succeeded(), eq(${{ parameters.SKIP_ID_REPLACEMENTS }}, false))
+  inputs:
+    artifact: id-mappings-${{ parameters.ENVIRONMENT }}
+    path: $(Build.SourcesDirectory)/id-mappings/
+
+- task: PowerShell@2
+  name: ApplyIdReplacements
+  displayName: 'Apply ID Replacements'
+  condition: and(succeeded(), eq(${{ parameters.SKIP_ID_REPLACEMENTS }}, false))
+  inputs:
+    filePath: '$(Build.SourcesDirectory)/automation_scripts/Apply-IdReplacements.ps1'
+    arguments: >-
+      -MappingsFilePath "$(Build.SourcesDirectory)/id-mappings/mappings.json"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+    pwsh: true
+
+- task: UsePythonVersion@0
+  inputs:
+    versionSpec: '3.12'
+    addToPath: true
+
+# Install ODBC Driver for SQL Server (required for pyodbc on Linux agents)
+# Reference: https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server
+- script: |
+    # Download and install Microsoft repo package
+    curl -sSL -O https://packages.microsoft.com/config/ubuntu/$(grep VERSION_ID /etc/os-release | cut -d '"' -f 2)/packages-microsoft-prod.deb
+    sudo dpkg -i packages-microsoft-prod.deb
+    rm packages-microsoft-prod.deb
+    
+    # Install ODBC driver
+    sudo apt-get update
+    sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+    
+    # Verify installation
+    odbcinst -q -d
+  displayName: 'Install ODBC Driver 18 for SQL Server'
+
+- task: AzurePowerShell@5
+  name: RunPipelineIntegrationTests
+  displayName: 'Run Pipeline Integration Tests'
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Run-PipelineTests.ps1'
+    ScriptArguments: >
+      -SourceDirectory "$(Build.SourcesDirectory)"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -TestResultsPath "$(Build.ArtifactStagingDirectory)/pipeline-integration-test-results.xml"
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true
+
+- task: PublishTestResults@2
+  displayName: 'Publish Pipeline Integration Test Results'
+  condition: always()
+  inputs:
+    testResultsFormat: 'JUnit'
+    testResultsFiles: '$(Build.ArtifactStagingDirectory)/pipeline-integration-test-results.xml'
+    testRunTitle: 'Pipeline Integration Tests - ${{ parameters.ENVIRONMENT }}'
+    failTaskOnFailedTests: true

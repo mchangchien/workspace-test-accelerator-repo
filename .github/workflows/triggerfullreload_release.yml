@@ -1,0 +1,61 @@
+name: triggerfullreload-release
+
+on:
+  workflow_call:
+    secrets:
+      TENANT_ID:
+        required: true
+      SUBSCRIPTION_ID:
+        required: true
+      SERVICE_PRINCIPAL_CLIENT_ID:
+        required: true
+    inputs:
+      ENVIRONMENT:
+        required: true
+        type: string
+      UPDATED_FILE_PATHS:
+        required: true
+        type: string
+        
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  triggerfullreload-release:
+    runs-on: ubuntu-22.04
+
+    environment: 
+      name: ${{ inputs.ENVIRONMENT }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: OIDC Login to Azure Public Cloud with AzPowershell
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+          tenant-id: ${{ secrets.TENANT_ID }}
+          subscription-id: ${{ secrets.SUBSCRIPTION_ID }}
+          enable-AzPSSession: true
+
+      # Uncomment if using self hosted runner
+      #- name: Install Software On Self Hosted Runner
+      #  run: |
+      #    sudo apt-get update -y
+      #    curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+      #    sudo apt-get install -y wget
+      #    wget https://github.com/PowerShell/PowerShell/releases/download/v7.4.2/powershell_7.4.2-1.deb_amd64.deb
+      #    sudo dpkg -i powershell_7.4.2-1.deb_amd64.deb
+      #    sudo apt-get install -f
+      #    rm powershell_7.4.2-1.deb_amd64.deb
+
+      - name: DeployCommittedMetadataUpdates
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Deploy-FullReloadRecords.ps1 `
+              -UpdatedFilePaths '${{ inputs.UPDATED_FILE_PATHS }}' `
+              -GitFolderName '${{ vars.WORKSPACE_GIT_FOLDER_NAME }}' `
+              -SourceDirectory '${{ github.workspace }}'

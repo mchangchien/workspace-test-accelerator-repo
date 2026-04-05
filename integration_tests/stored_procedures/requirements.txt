@@ -1,0 +1,12 @@
+# Stored Procedure Test Dependencies
+# ==================================
+
+# Testing framework
+pytest>=7.0.0
+pytest-xdist>=3.0.0  # Parallel test execution (optional)
+
+# Database connectivity
+pyodbc>=4.0.35
+
+# Azure authentication (for service principal in CI/CD)
+azure-identity>=1.12.0

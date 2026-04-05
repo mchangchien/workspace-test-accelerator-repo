@@ -1,0 +1,246 @@
+trigger:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    # TODO: Replace with your actual workspace Git folder name (e.g., MyWorkspace/*)
+    - YourWorkspaceFolderName/*
+
+# Pipeline parameters - configurable from ADO UI when running manually
+parameters:
+- name: deploy_to_qa
+  displayName: 'Deploy to QA'
+  type: boolean
+  default: true
+
+- name: deploy_to_prod
+  displayName: 'Deploy to Production'
+  type: boolean
+  default: true
+
+- name: deploy_dacpacs
+  displayName: 'Deploy DACPACs'
+  type: boolean
+  default: true
+
+- name: deploy_metadata
+  displayName: 'Deploy Metadata'
+  type: boolean
+  default: true
+
+- name: deploy_custom_notebooks
+  displayName: 'Deploy Custom Function Notebooks'
+  type: boolean
+  default: true
+
+- name: run_post_deploy_procs
+  displayName: 'Run Post-Deployment Stored Procedures'
+  type: boolean
+  default: true
+
+- name: deploy_workspace_artifacts
+  displayName: 'Deploy Workspace Artifacts'
+  type: boolean
+  default: true
+
+- name: run_stored_procedure_tests
+  displayName: 'Run Stored Procedure Tests'
+  type: boolean
+  default: true
+
+- name: run_pipeline_tests
+  displayName: 'Run Pipeline Integration Tests'
+  type: boolean
+  default: true
+
+- name: run_notebook_tests
+  displayName: 'Run Notebook Integration Tests'
+  type: boolean
+  default: true
+
+variables:
+- group: fabric_settings
+
+stages:
+- stage: BuildDacpacs
+  displayName: 'Build DACPACs'
+  condition: and(not(canceled()), succeeded(), eq('${{ parameters.deploy_dacpacs }}', 'true'))
+  jobs:
+  - job: ExtractPublishDacpacFiles
+    cancelTimeoutInMinutes: 1
+    steps:
+    - checkout: self
+      fetchDepth: 0 
+
+    - task: UseDotNet@2
+      inputs:
+        packageType: 'sdk'
+        version: '8.x'
+        installationPath: $(Agent.ToolsDirectory)/dotnet
+
+    - script: |
+        dotnet tool install -g microsoft.sqlpackage
+      displayName: 'Install SqlPackage'
+
+    - task: AzureCLI@2
+      name: ExtractDacpacFiles
+      displayName: ExtractDacpacFiles
+      inputs:
+        azureSubscription: "$(DEV_SERVICE_CONNECTION_NAME)"
+        scriptType: pscore
+        scriptLocation: scriptPath
+        scriptPath: '$(Build.SourcesDirectory)/automation_scripts/Extract-DacpacFiles.ps1'
+        arguments: >
+          -WorkspaceId "$(DEV_WORKSPACE_ID)"
+          -OutputPath "./Dacpacs"          
+
+    - task: PublishPipelineArtifact@1
+      displayName: PublishDacpacFiles
+      inputs:
+        targetPath: ./Dacpacs/
+        artifactName: Dacpacs
+
+
+- stage: DeployToQA
+  displayName: 'Deploy to QA'
+  dependsOn: BuildDacpacs
+  condition: and(not(canceled()), in(dependencies.BuildDacpacs.result, 'Succeeded', 'Skipped'), eq('${{ parameters.deploy_to_qa }}', 'true'))
+  jobs:
+  - deployment: QA_DeployWorkspace
+    displayName: QA_DeployWorkspace
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+
+    environment: 'Fabric-Core-QA'
+    strategy:
+      # Default deployment strategy
+      runOnce:
+        deploy:
+          steps:
+            # deploy to QA 
+            - template: ./release.yml
+              parameters:
+                ENVIRONMENT: QA
+                SERVICE_CONNECTION_NAME: $(QA_SERVICE_CONNECTION_NAME)
+                DEV_WORKSPACE_ID: $(DEV_WORKSPACE_ID)
+                WORKSPACE_ID: $(QA_WORKSPACE_ID)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+                DEPLOY_DACPACS: ${{ parameters.deploy_dacpacs }}
+                DEPLOY_WORKSPACE: ${{ parameters.deploy_workspace_artifacts }}
+                DEPLOY_METADATA: ${{ parameters.deploy_metadata }}
+                DEPLOY_CUSTOM_NOTEBOOKS: ${{ parameters.deploy_custom_notebooks }}
+                RUN_POST_DEPLOY_PROCS: ${{ parameters.run_post_deploy_procs }}
+
+# =============================================================================
+# TEST STAGE: Run all tests in parallel after QA deployment
+# =============================================================================
+# This stage runs 3 test suites simultaneously:
+#   1. Stored Procedure Unit Tests (pytest against Fabric Warehouse)
+#   2. Pipeline Integration Tests (end-to-end pipeline tests via REST API)
+#   3. Notebook Integration Tests (unit tests executed via NB_Integration_Tests)
+#
+# All jobs run in PARALLEL, significantly reducing total test time.
+# If any test job fails, the stage fails (blocking production deployment).
+# =============================================================================
+- stage: TestQA
+  displayName: 'Run QA Tests (Parallel)'
+  dependsOn: DeployToQA
+  condition: and(not(canceled()), in(dependencies.DeployToQA.result, 'Succeeded', 'Skipped'), or(eq('${{ parameters.run_stored_procedure_tests }}', 'true'), eq('${{ parameters.run_pipeline_tests }}', 'true'), eq('${{ parameters.run_notebook_tests }}', 'true')))
+  jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Stored Procedure Unit Tests
+  # ---------------------------------------------------------------------------
+  - deployment: StoredProcedureTests
+    displayName: 'Stored Procedure Tests'
+    condition: and(not(canceled()), succeeded(), eq('${{ parameters.run_stored_procedure_tests }}', 'true'))
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+    environment: 'Fabric-Core-QA'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - template: ./test-stored-procedures.yml
+              parameters:
+                ENVIRONMENT: QA
+                SERVICE_CONNECTION_NAME: $(QA_SERVICE_CONNECTION_NAME)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Pipeline Integration Tests
+  # ---------------------------------------------------------------------------
+  - deployment: PipelineIntegrationTests
+    displayName: 'Pipeline Integration Tests'
+    condition: and(not(canceled()), succeeded(), eq('${{ parameters.run_pipeline_tests }}', 'true'))
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+    environment: 'Fabric-Core-QA'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - template: ./test-pipelines.yml
+              parameters:
+                ENVIRONMENT: QA
+                SERVICE_CONNECTION_NAME: $(QA_SERVICE_CONNECTION_NAME)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+
+#  # ---------------------------------------------------------------------------
+#  # Job 3: Notebook Integration Tests
+#  # ---------------------------------------------------------------------------
+  - deployment: NotebookIntegrationTests
+    displayName: 'Notebook Integration Tests'
+    condition: and(not(canceled()), succeeded(), eq('${{ parameters.run_notebook_tests }}', 'true'))
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+    environment: 'Fabric-Core-QA'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - template: ./test-notebooks.yml
+              parameters:
+                ENVIRONMENT: QA
+                SERVICE_CONNECTION_NAME: $(QA_SERVICE_CONNECTION_NAME)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+
+- stage: DeployToProd
+  displayName: 'Deploy to PROD'
+  dependsOn: TestQA  # Production only deploys after all QA tests pass
+  condition: and(not(canceled()), in(dependencies.TestQA.result, 'Succeeded', 'Skipped'), eq('${{ parameters.deploy_to_prod }}', 'true'))
+  jobs:
+  - deployment: PROD_DeployWorkspace
+    displayName: PROD_DeployWorkspace
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+
+    environment: 'Fabric-Core-PROD'
+    strategy:
+      # Default deployment strategy
+      runOnce:
+        deploy:
+          steps:
+            # deploy to PROD 
+            - template: ./release.yml
+              parameters:
+                ENVIRONMENT: PROD
+                SERVICE_CONNECTION_NAME: $(PROD_SERVICE_CONNECTION_NAME)
+                DEV_WORKSPACE_ID: $(DEV_WORKSPACE_ID)
+                WORKSPACE_ID: $(PROD_WORKSPACE_ID)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+                DEPLOY_DACPACS: ${{ parameters.deploy_dacpacs }}
+                DEPLOY_WORKSPACE: ${{ parameters.deploy_workspace_artifacts }}
+                DEPLOY_METADATA: ${{ parameters.deploy_metadata }}
+                DEPLOY_CUSTOM_NOTEBOOKS: ${{ parameters.deploy_custom_notebooks }}
+                RUN_POST_DEPLOY_PROCS: ${{ parameters.run_post_deploy_procs }}
+
+# NOTE: Integration tests are intentionally NOT run against PROD.
+# They write test data (negative Table_IDs, test files, Delta tables) into the
+# target environment and consume production capacity. QA tests validate the code;
+# for PROD, use post-deployment smoke tests and monitoring instead.

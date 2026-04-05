@@ -1,0 +1,78 @@
+# Workspace CI/CD Test: Notebooks (Reusable)
+# Converted from ADO Pipeline: ado_pipelines/Workspace_CICD/test-notebooks.yml
+#
+# This workflow uploads unit/integration test files from integration_tests/notebooks/
+# to the metadata lakehouse and executes NB_Integration_Tests notebook.
+#
+# NB_Integration_Tests notebook:
+#   - Loads test_*.py files from Files/integration_tests/
+#   - Instantiates all unittest.TestCase classes found in those files
+#   - Runs tests with detailed pass/fail reporting
+#   - Raises an exception if any tests fail (which fails this pipeline step)
+#
+# Authentication: Uses OIDC (Workload Identity Federation) - no secrets required.
+
+name: workspace-cicd-test-notebooks
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Target environment (development, qa, production)'
+        required: true
+        type: string
+      skip_id_replacements:
+        description: 'Skip downloading and applying ID mappings (for same-workspace deployments)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-notebooks:
+    name: Notebook Integration Tests - ${{ inputs.environment }}
+    runs-on: ubuntu-22.04
+    
+    environment: 
+      name: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: OIDC Login to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+          tenant-id: ${{ secrets.TENANT_ID }}
+          subscription-id: ${{ secrets.SUBSCRIPTION_ID }}
+          enable-AzPSSession: true
+
+      - name: Download ID Mappings
+        if: ${{ !inputs.skip_id_replacements }}
+        uses: actions/download-artifact@v4
+        with:
+          name: id-mappings-${{ inputs.environment }}
+          path: ./id-mappings/
+
+      - name: Apply ID Replacements
+        if: ${{ !inputs.skip_id_replacements }}
+        shell: pwsh
+        run: |
+          ./automation_scripts/Apply-IdReplacements.ps1 `
+            -MappingsFilePath "./id-mappings/mappings.json" `
+            -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+            -SourceDirectory "${{ github.workspace }}"
+
+      - name: Upload Test Files and Run NB_Integration_Tests
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Run-NotebookTests.ps1 `
+              -SourceDirectory "${{ github.workspace }}" `
+              -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+              -TestFilesPath "integration_tests/notebooks"

@@ -1,0 +1,101 @@
+trigger:
+  branches:
+    include:
+    - main
+  paths:
+    include:
+    - workspaces/*/*/managed_private_endpoints.csv
+
+variables:
+- group: fabric_settings
+
+stages:
+- stage: GetUpdatedFiles
+  jobs:
+  - job: GetUpdatedFiles
+    steps:
+    - checkout: self
+      fetchDepth: 0 
+
+    - pwsh: >
+        ./automation_scripts/Get-UpdatedFilePaths.ps1
+        -CommitSha '$(Build.SourceVersion)'
+        -FilePattern 'workspaces/*/*/managed_private_endpoints.csv'
+        -SplitByEnvironment
+        -OutputMode ado
+      name: updated_file_paths
+
+- stage: DeployToDev
+  dependsOn: 
+    - GetUpdatedFiles
+  condition: ne( dependencies.GetUpdatedFiles.outputs['GetUpdatedFiles.updated_file_paths.dev_paths_to_updated_files'], '[]')
+  variables:
+    UPDATED_FILES: $[ stageDependencies.GetUpdatedFiles.GetUpdatedFiles.outputs['updated_file_paths.dev_paths_to_updated_files'] ]
+  jobs:
+  - deployment: DEV_DeployPrivateEndpoints
+    displayName: DEV_DeployPrivateEndpoints
+    #pool:
+    #  name: self-hosted-runner
+
+    environment: 'Fabric-Core-DEV'
+    strategy:
+      # Default deployment strategy
+      runOnce:
+        deploy:
+          steps:
+            # deploy to DEV 
+            - template: ./release.yml
+              parameters:
+                ENVIRONMENT: DEV
+                SERVICE_CONNECTION_NAME: $(DEV_SERVICE_CONNECTION_NAME)
+                UPDATED_FILE_PATHS: $(UPDATED_FILES)
+        
+- stage: DeployToQA
+  dependsOn: 
+    - GetUpdatedFiles
+  condition: ne( dependencies.GetUpdatedFiles.outputs['GetUpdatedFiles.updated_file_paths.qa_paths_to_updated_files'], '[]')
+  variables:
+    UPDATED_FILES: $[ stageDependencies.GetUpdatedFiles.GetUpdatedFiles.outputs['updated_file_paths.qa_paths_to_updated_files'] ]
+  jobs:
+  - deployment: QA_DeployPrivateEndpoints
+    displayName: QA_DeployPrivateEndpoints
+    #pool:
+    #  name: self-hosted-runner
+
+    environment: 'Fabric-Core-QA'
+    strategy:
+      # Default deployment strategy
+      runOnce:
+        deploy:
+          steps:
+            # deploy to QA 
+            - template: ./release.yml
+              parameters:
+                ENVIRONMENT: QA
+                SERVICE_CONNECTION_NAME: $(QA_SERVICE_CONNECTION_NAME)
+                UPDATED_FILE_PATHS: $(UPDATED_FILES)
+
+- stage: DeployToProd
+  dependsOn: 
+    - GetUpdatedFiles
+  condition: ne( dependencies.GetUpdatedFiles.outputs['GetUpdatedFiles.updated_file_paths.prod_paths_to_updated_files'], '[]')
+  variables:
+    UPDATED_FILES: $[ stageDependencies.GetUpdatedFiles.GetUpdatedFiles.outputs['updated_file_paths.prod_paths_to_updated_files'] ]
+  jobs:
+  - deployment: PROD_DeployPrivateEndpoints
+    displayName: PROD_DeployPrivateEndpoints
+    #pool:
+    #  name: self-hosted-runner
+
+    environment: 'Fabric-Core-PROD'
+    strategy:
+      # Default deployment strategy
+      runOnce:
+        deploy:
+          steps:
+            # deploy to Prod 
+            - template: ./release.yml
+              parameters:
+                ENVIRONMENT: PROD
+                SERVICE_CONNECTION_NAME: $(PROD_SERVICE_CONNECTION_NAME)
+                UPDATED_FILE_PATHS: $(UPDATED_FILES)

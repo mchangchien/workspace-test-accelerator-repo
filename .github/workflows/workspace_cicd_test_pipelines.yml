@@ -1,0 +1,97 @@
+# Workspace CI/CD Test: Pipelines (Reusable)
+# Converted from ADO Pipeline: ado_pipelines/Workspace_CICD/test-pipelines.yml
+#
+# Tests the file ingestion pipelines end-to-end via Fabric REST API.
+# Uses NEGATIVE Table_IDs (-99999) to ensure test data isolation from real data.
+#
+# Prerequisites:
+#   - Warehouse and stored procedures have been deployed
+#   - Pipelines have been deployed to the workspace
+#   - Service principal has Fabric API access and SQL access
+#
+# Authentication: Uses OIDC (Workload Identity Federation) - no secrets required.
+
+name: workspace-cicd-test-pipelines
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Target environment (development, qa, production)'
+        required: true
+        type: string
+      skip_id_replacements:
+        description: 'Skip downloading and applying ID mappings (for same-workspace deployments)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-pipelines:
+    name: Pipeline Integration Tests - ${{ inputs.environment }}
+    runs-on: ubuntu-22.04
+    
+    environment: 
+      name: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Install ODBC Driver for SQL Server (required for pyodbc on Linux agents)
+      - name: Install ODBC Driver 18 for SQL Server
+        run: |
+          # Download and install Microsoft repo package
+          curl -sSL -O https://packages.microsoft.com/config/ubuntu/$(grep VERSION_ID /etc/os-release | cut -d '"' -f 2)/packages-microsoft-prod.deb
+          sudo dpkg -i packages-microsoft-prod.deb
+          rm packages-microsoft-prod.deb
+          
+          # Install ODBC driver
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+          
+          # Verify installation
+          odbcinst -q -d
+
+      - name: OIDC Login to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+          tenant-id: ${{ secrets.TENANT_ID }}
+          subscription-id: ${{ secrets.SUBSCRIPTION_ID }}
+          enable-AzPSSession: true
+
+      - name: Download ID Mappings
+        if: ${{ !inputs.skip_id_replacements }}
+        uses: actions/download-artifact@v4
+        with:
+          name: id-mappings-${{ inputs.environment }}
+          path: ./id-mappings/
+
+      - name: Apply ID Replacements
+        if: ${{ !inputs.skip_id_replacements }}
+        shell: pwsh
+        run: |
+          ./automation_scripts/Apply-IdReplacements.ps1 `
+            -MappingsFilePath "./id-mappings/mappings.json" `
+            -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+            -SourceDirectory "${{ github.workspace }}"
+
+      - name: Run Pipeline Integration Tests
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Run-PipelineTests.ps1 `
+              -SourceDirectory "${{ github.workspace }}" `
+              -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+              -TestResultsPath "${{ github.workspace }}/test-results/pipeline-integration-test-results.xml"

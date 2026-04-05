@@ -1,0 +1,267 @@
+trigger:
+  branches:
+    include:
+    - development
+  paths:
+    include:
+    # TODO: Replace 'YourWorkspaceFolderName' with your actual workspace Git folder name
+    - YourWorkspaceFolderName/**
+
+# Pipeline parameters - configurable from ADO UI when running manually
+parameters:
+- name: deploy_workspace
+  displayName: 'Deploy Workspace Artifacts'
+  type: boolean
+  default: true
+- name: deploy_metadata
+  displayName: 'Deploy Metadata SQL Records'
+  type: boolean
+  default: true
+- name: deploy_custom_notebooks
+  displayName: 'Deploy Custom Function Notebooks'
+  type: boolean
+  default: true
+- name: run_post_deploy_procs
+  displayName: 'Run Post-Deployment Stored Procedures'
+  type: boolean
+  default: true
+- name: run_stored_procedure_tests
+  displayName: 'Run Stored Procedure Tests'
+  type: boolean
+  default: true
+- name: run_pipeline_tests
+  displayName: 'Run Pipeline Integration Tests'
+  type: boolean
+  default: true
+- name: run_notebook_tests
+  displayName: 'Run Notebook Integration Tests'
+  type: boolean
+  default: true
+
+variables:
+- group: fabric_settings
+
+stages:
+- stage: DeployToDevFabricWorkspace
+  jobs:
+  - job: DeployToDevFabricWorkspace
+    steps:
+    - checkout: self
+      fetchDepth: 0  # Full history needed for accurate git log timestamps
+
+    # Uncomment if using self hosted runner
+    #- task: Bash@3
+    #  inputs:
+    #    targetType: 'inline'
+    #    script: |
+    #      sudo apt-get update -y
+    #      # Azure CLI
+    #      curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+    #
+    #      ### Powershell
+    #      # Install pre-requisite packages.
+    #      sudo apt-get install -y wget
+    #
+    #      # Download the PowerShell package file
+    #      wget https://github.com/PowerShell/PowerShell/releases/download/v7.4.2/powershell_7.4.2-1.deb_amd64.deb
+    #
+    #      ###################################
+    #      # Install the PowerShell package
+    #      sudo dpkg -i powershell_7.4.2-1.deb_amd64.deb
+    #
+    #      # Resolve missing dependencies and finish the install (if necessary)
+    #      sudo apt-get install -f
+    #
+    #      # Delete the downloaded package file
+    #      rm powershell_7.4.2-1.deb_amd64.deb
+    #
+    #      Install-Module -Name SqlServer -Force 
+    #  displayName: 'Install Software'
+
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+        addToPath: true
+
+    - script: |
+        pip install fabric-cicd
+      displayName: 'Install fabric-cicd'
+      condition: and(succeeded(), eq('${{ parameters.deploy_workspace }}', 'true'))
+
+    # =====================================================================================
+    # PRE-DEPLOYMENT VALIDATION: Validate all metadata SQL files before deployment
+    # Exits with code 1 only on errors — warnings do NOT block deployment
+    # =====================================================================================
+    - task: PowerShell@2
+      name: ValidateMetadata
+      displayName: Validate Metadata SQL Files
+      condition: and(succeeded(), eq('${{ parameters.deploy_metadata }}', 'true'))
+      inputs:
+        filePath: '$(Build.SourcesDirectory)/automation_scripts/Validate-MetadataRecords.ps1'
+        arguments: >-
+          -GitFolderName "$(WORKSPACE_GIT_FOLDER_NAME)"
+          -SourceDirectory "$(Build.SourcesDirectory)"
+          -Environment "DEV"
+        pwsh: true
+
+    # =====================================================================================
+    # DEPLOY WORKSPACE ARTIFACTS (fabric-cicd)
+    # Deploys to DEV workspace — SkipIdReplacement since source == target
+    # No DACPAC deployment (DACPACs are extracted FROM DEV, not deployed TO it)
+    # =====================================================================================
+    - task: AzureCLI@2
+      name: deploy_workspaceArtifacts
+      displayName: Deploy Workspace Artifacts
+      condition: and(succeeded(), eq('${{ parameters.deploy_workspace }}', 'true'))
+      inputs:
+        azureSubscription: $(DEV_SERVICE_CONNECTION_NAME)
+        scriptType: pscore
+        scriptLocation: scriptPath
+        scriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-WorkspaceArtifacts-And-ReplaceIds.ps1'
+        arguments: >-
+          -DevWorkspaceId "$(DEV_WORKSPACE_ID)"
+          -TargetWorkspaceId "$(DEV_WORKSPACE_ID)"
+          -GitFolderName "$(WORKSPACE_GIT_FOLDER_NAME)"
+          -Environment "DEV"
+          -SourceDirectory "$(Build.SourcesDirectory)"
+          -DeployDacpacs $false
+          -DeployWorkspace $true
+          -SkipIdReplacement
+
+    # =====================================================================================
+    # DEPLOY METADATA SQL RECORDS
+    # Executes metadata SQL files against the Fabric warehouse
+    # =====================================================================================
+    - task: AzurePowerShell@5
+      name: DeployUpdatedMetadataTableRecords
+      displayName: Deploy Updated Metadata Table Records
+      condition: and(succeeded(), eq('${{ parameters.deploy_metadata }}', 'true'))
+      inputs:
+        azureSubscription: $(DEV_SERVICE_CONNECTION_NAME)
+        ScriptType: FilePath
+        ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-MetadataRecords.ps1'
+        ScriptArguments: >
+          -SourceDirectory "$(Build.SourcesDirectory)"
+          -GitFolderName "$(WORKSPACE_GIT_FOLDER_NAME)"
+          -Environment "DEV"
+        azurePowerShellVersion: 'LatestVersion'
+        pwsh: true
+
+    # =====================================================================================
+    # DEPLOY CUSTOM FUNCTION NOTEBOOKS
+    # Deploys custom function notebooks referenced in metadata to
+    # lakehouse Files/custom_functions/ for fast production loading via run_cell
+    # =====================================================================================
+    - task: AzurePowerShell@5
+      name: deploy_custom_notebooks
+      displayName: Deploy Custom Notebooks
+      condition: and(succeeded(), eq('${{ parameters.deploy_custom_notebooks }}', 'true'))
+      inputs:
+        azureSubscription: $(DEV_SERVICE_CONNECTION_NAME)
+        ScriptType: FilePath
+        ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-CustomNotebooks.ps1'
+        ScriptArguments: >-
+          -TargetWorkspaceId "$(DEV_WORKSPACE_ID)"
+          -GitFolderName "$(WORKSPACE_GIT_FOLDER_NAME)"
+          -SourceDirectory "$(Build.SourcesDirectory)"
+        azurePowerShellVersion: 'LatestVersion'
+        pwsh: true
+
+    # =====================================================================================
+    # RUN POST-DEPLOYMENT STORED PROCEDURES
+    # Executes idempotent stored procedures that initialise reference data
+    # (e.g., Create_Date_Dimension). Each SP checks whether data already exists
+    # and skips execution when the target table is already populated.
+    # =====================================================================================
+    - task: AzurePowerShell@5
+      name: run_post_deploy_procs
+      displayName: Run Post-Deployment Stored Procedures
+      condition: and(succeeded(), eq('${{ parameters.run_post_deploy_procs }}', 'true'))
+      inputs:
+        azureSubscription: $(DEV_SERVICE_CONNECTION_NAME)
+        ScriptType: FilePath
+        ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Run-PostDeploymentStoredProcedures.ps1'
+        ScriptArguments: >-
+          -GitFolderName "$(WORKSPACE_GIT_FOLDER_NAME)"
+          -SourceDirectory "$(Build.SourcesDirectory)"
+        azurePowerShellVersion: 'LatestVersion'
+        pwsh: true
+
+# =============================================================================
+# TEST STAGE: Run all tests in parallel after DEV deployment
+# =============================================================================
+# This stage runs 3 test suites simultaneously:
+#   1. Stored Procedure Unit Tests (pytest against Fabric Warehouse)
+#   2. Pipeline Integration Tests (end-to-end pipeline tests via REST API)
+#   3. Notebook Integration Tests (unit tests executed via NB_Integration_Tests)
+#
+# All jobs run in PARALLEL, significantly reducing total test time.
+# ID replacements are skipped since source == target (same DEV workspace).
+# =============================================================================
+- stage: TestDev
+  displayName: 'Run DEV Tests (Parallel)'
+  dependsOn: DeployToDevFabricWorkspace
+  condition: and(not(canceled()), in(dependencies.DeployToDevFabricWorkspace.result, 'Succeeded', 'Skipped'), or(eq('${{ parameters.run_stored_procedure_tests }}', 'true'), eq('${{ parameters.run_pipeline_tests }}', 'true'), eq('${{ parameters.run_notebook_tests }}', 'true')))
+  jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Stored Procedure Unit Tests
+  # ---------------------------------------------------------------------------
+  - deployment: StoredProcedureTests
+    displayName: 'Stored Procedure Tests'
+    condition: and(not(canceled()), succeeded(), eq('${{ parameters.run_stored_procedure_tests }}', 'true'))
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+    environment: 'Fabric-Core-DEV'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - template: ./test-stored-procedures.yml
+              parameters:
+                ENVIRONMENT: DEV
+                SERVICE_CONNECTION_NAME: $(DEV_SERVICE_CONNECTION_NAME)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+                SKIP_ID_REPLACEMENTS: true
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Pipeline Integration Tests
+  # ---------------------------------------------------------------------------
+  - deployment: PipelineIntegrationTests
+    displayName: 'Pipeline Integration Tests'
+    condition: and(not(canceled()), succeeded(), eq('${{ parameters.run_pipeline_tests }}', 'true'))
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+    environment: 'Fabric-Core-DEV'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - template: ./test-pipelines.yml
+              parameters:
+                ENVIRONMENT: DEV
+                SERVICE_CONNECTION_NAME: $(DEV_SERVICE_CONNECTION_NAME)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+                SKIP_ID_REPLACEMENTS: true
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Notebook Integration Tests
+  # ---------------------------------------------------------------------------
+  - deployment: NotebookIntegrationTests
+    displayName: 'Notebook Integration Tests'
+    condition: and(not(canceled()), succeeded(), eq('${{ parameters.run_notebook_tests }}', 'true'))
+    cancelTimeoutInMinutes: 1
+    #pool:
+    #  name: self-hosted-runner
+    environment: 'Fabric-Core-DEV'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - template: ./test-notebooks.yml
+              parameters:
+                ENVIRONMENT: DEV
+                SERVICE_CONNECTION_NAME: $(DEV_SERVICE_CONNECTION_NAME)
+                WORKSPACE_GIT_FOLDER_NAME: $(WORKSPACE_GIT_FOLDER_NAME)
+                SKIP_ID_REPLACEMENTS: true

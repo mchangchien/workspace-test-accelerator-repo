@@ -1,0 +1,90 @@
+# =====================================================================================
+# TEST TEMPLATE: Stored Procedure Unit Tests
+# =====================================================================================
+# This template runs pytest unit tests against the Fabric Warehouse stored procedures
+# to validate they work correctly after deployment.
+#
+# Prerequisites:
+#   - Warehouse and stored procedures have been deployed (via DACPAC or workspace_cicd)
+#   - Service principal has SQL access to the Fabric Warehouse
+#   - integration_tests/stored_procedures/ folder exists in the repo
+#
+# Authentication: Uses OIDC (Workload Identity Federation) - no secrets required.
+# =====================================================================================
+
+parameters:
+- name: ENVIRONMENT
+  type: string
+- name: SERVICE_CONNECTION_NAME
+  type: string
+- name: WORKSPACE_GIT_FOLDER_NAME
+  type: string
+- name: SKIP_ID_REPLACEMENTS
+  type: boolean
+  default: false
+
+steps:
+- checkout: self
+
+- task: DownloadPipelineArtifact@2
+  displayName: Download ID Mappings
+  condition: and(succeeded(), eq(${{ parameters.SKIP_ID_REPLACEMENTS }}, false))
+  inputs:
+    artifact: id-mappings-${{ parameters.ENVIRONMENT }}
+    path: $(Build.SourcesDirectory)/id-mappings/
+
+- task: PowerShell@2
+  name: ApplyIdReplacements
+  displayName: 'Apply ID Replacements'
+  condition: and(succeeded(), eq(${{ parameters.SKIP_ID_REPLACEMENTS }}, false))
+  inputs:
+    filePath: '$(Build.SourcesDirectory)/automation_scripts/Apply-IdReplacements.ps1'
+    arguments: >-
+      -MappingsFilePath "$(Build.SourcesDirectory)/id-mappings/mappings.json"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+    pwsh: true
+
+- task: UsePythonVersion@0
+  inputs:
+    versionSpec: '3.12'
+    addToPath: true
+
+# Install ODBC Driver for SQL Server (required for pyodbc on Linux agents)
+# Reference: https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server
+- script: |
+    # Download and install Microsoft repo package
+    curl -sSL -O https://packages.microsoft.com/config/ubuntu/$(grep VERSION_ID /etc/os-release | cut -d '"' -f 2)/packages-microsoft-prod.deb
+    sudo dpkg -i packages-microsoft-prod.deb
+    rm packages-microsoft-prod.deb
+    
+    # Install ODBC driver
+    sudo apt-get update
+    sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18
+    
+    # Verify installation
+    odbcinst -q -d
+  displayName: 'Install ODBC Driver 18 for SQL Server'
+
+- task: AzurePowerShell@5
+  name: RunStoredProcedureTests
+  displayName: 'Run Stored Procedure Unit Tests'
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Run-StoredProcedureTests.ps1'
+    ScriptArguments: >
+      -SourceDirectory "$(Build.SourcesDirectory)"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -TestResultsPath "$(Build.ArtifactStagingDirectory)/stored-proc-test-results.xml"
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true
+
+- task: PublishTestResults@2
+  displayName: 'Publish Stored Procedure Test Results'
+  condition: always()
+  inputs:
+    testResultsFormat: 'JUnit'
+    testResultsFiles: '$(Build.ArtifactStagingDirectory)/stored-proc-test-results.xml'
+    testRunTitle: 'Stored Procedure Unit Tests - ${{ parameters.ENVIRONMENT }}'
+    failTaskOnFailedTests: true

@@ -1,0 +1,82 @@
+# This is a basic workflow to help you get started with Actions
+
+name: managed-private-endpoint-orchestrator
+
+# Controls when the workflow will run
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - workspaces/*/*/managed_private_endpoints.csv
+
+permissions:
+  id-token: write
+  contents: read
+
+# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+jobs:
+
+  get-updated-files:
+
+    # The type of runner that the job will run on
+    runs-on: ubuntu-22.04
+
+    outputs:
+      dev_paths_to_updated_files: ${{ steps.get-updated-files.outputs.dev_paths_to_updated_files }}
+      qa_paths_to_updated_files: ${{ steps.get-updated-files.outputs.qa_paths_to_updated_files }}
+      prod_paths_to_updated_files: ${{ steps.get-updated-files.outputs.prod_paths_to_updated_files }}
+
+    steps:
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - name: checkout repo with depth of 0
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: GetUpdatedFiles
+        id: get-updated-files
+        shell: pwsh
+        run: >
+          ./automation_scripts/Get-UpdatedFilePaths.ps1
+          -CommitSha '${{ github.sha }}'
+          -BeforeSha '${{ github.event.before }}'
+          -FilePattern 'workspaces/*/*/managed_private_endpoints.csv'
+          -SplitByEnvironment
+          -OutputMode github
+
+  deploy-to-dev-env:
+    needs: get-updated-files
+    if: ${{ needs.get-updated-files.outputs.dev_paths_to_updated_files != '[]' }}
+    uses: ./.github/workflows/managed_private_endpoint_release.yml
+    with:
+      ENVIRONMENT: 'development'
+      UPDATED_FILE_PATHS: ${{ needs.get-updated-files.outputs.dev_paths_to_updated_files }}
+    secrets:
+      TENANT_ID: ${{ secrets.TENANT_ID }}
+      SUBSCRIPTION_ID: ${{ secrets.SUBSCRIPTION_ID }}
+      SERVICE_PRINCIPAL_CLIENT_ID: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+
+  deploy-to-qa-env:
+    needs: get-updated-files
+    if: ${{ needs.get-updated-files.outputs.qa_paths_to_updated_files != '[]' }}
+    uses: ./.github/workflows/managed_private_endpoint_release.yml
+    with:
+      ENVIRONMENT: 'qa'
+      UPDATED_FILE_PATHS: ${{ needs.get-updated-files.outputs.qa_paths_to_updated_files }}
+    secrets:
+      TENANT_ID: ${{ secrets.TENANT_ID }}
+      SUBSCRIPTION_ID: ${{ secrets.SUBSCRIPTION_ID }}
+      SERVICE_PRINCIPAL_CLIENT_ID: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+
+  deploy-to-prod-env:
+    needs: get-updated-files
+    if: ${{ needs.get-updated-files.outputs.prod_paths_to_updated_files != '[]' }}
+    uses: ./.github/workflows/managed_private_endpoint_release.yml
+    with:
+      ENVIRONMENT: 'production'
+      UPDATED_FILE_PATHS: ${{ needs.get-updated-files.outputs.prod_paths_to_updated_files }}
+    secrets:
+      TENANT_ID: ${{ secrets.TENANT_ID }}
+      SUBSCRIPTION_ID: ${{ secrets.SUBSCRIPTION_ID }}
+      SERVICE_PRINCIPAL_CLIENT_ID: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}

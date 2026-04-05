@@ -1,0 +1,234 @@
+# Workspace CI/CD Orchestration Workflow
+# Converted from ADO Pipeline: ado_pipelines/Workspace_CICD/orchestration.yml
+#
+# This workflow orchestrates the full CI/CD pipeline:
+#   1. Build DACPACs from DEV warehouse
+#   2. Deploy to QA environment
+#   3. Run parallel tests (Stored Procedures, Pipelines, Notebooks)
+#   4. Deploy to PROD environment (only if all QA tests pass)
+#
+# Triggered on changes to the dev/* folder (Fabric workspace Git folder).
+
+name: workspace-cicd-orchestration
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      # TODO: Replace 'YourWorkspaceFolderName' with your actual workspace Git folder name if different
+      - 'YourWorkspaceFolderName/*'
+      - 'YourWorkspaceFolderName/**/*'
+  
+  # Allow manual trigger with configurable options
+  workflow_dispatch:
+    inputs:
+      deploy_to_qa:
+        description: 'Deploy to QA'
+        required: true
+        default: true
+        type: boolean
+      deploy_to_prod:
+        description: 'Deploy to Production'
+        required: true
+        default: true
+        type: boolean
+      deploy_dacpacs:
+        description: 'Deploy DACPACs'
+        required: true
+        default: true
+        type: boolean
+      deploy_metadata:
+        description: 'Deploy Metadata'
+        required: true
+        default: true
+        type: boolean
+      deploy_custom_notebooks:
+        description: 'Deploy Custom Function Notebooks'
+        required: true
+        default: true
+        type: boolean
+      run_post_deploy_procs:
+        description: 'Run Post-Deployment Stored Procedures'
+        required: true
+        default: true
+        type: boolean
+      deploy_workspace_artifacts:
+        description: 'Deploy Workspace Artifacts'
+        required: true
+        default: true
+        type: boolean
+      run_stored_procedure_tests:
+        description: 'Run Stored Procedure Tests'
+        required: true
+        default: true
+        type: boolean
+      run_pipeline_tests:
+        description: 'Run Pipeline Integration Tests'
+        required: true
+        default: true
+        type: boolean
+      run_notebook_tests:
+        description: 'Run Notebook Integration Tests'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+# Default inputs for push triggers (all enabled)
+env:
+  DEPLOY_TO_QA: ${{ github.event.inputs.deploy_to_qa || 'true' }}
+  DEPLOY_TO_PROD: ${{ github.event.inputs.deploy_to_prod || 'true' }}
+  DEPLOY_DACPACS: ${{ github.event.inputs.deploy_dacpacs || 'true' }}
+  DEPLOY_METADATA: ${{ github.event.inputs.deploy_metadata || 'true' }}
+  DEPLOY_CUSTOM_NOTEBOOKS: ${{ github.event.inputs.deploy_custom_notebooks || 'true' }}
+  DEPLOY_WORKSPACE: ${{ github.event.inputs.deploy_workspace_artifacts || 'true' }}
+  RUN_POST_DEPLOY_PROCS: ${{ github.event.inputs.run_post_deploy_procs || 'true' }}
+  RUN_STORED_PROCEDURE_TESTS: ${{ github.event.inputs.run_stored_procedure_tests || 'true' }}
+  RUN_PIPELINE_TESTS: ${{ github.event.inputs.run_pipeline_tests || 'true' }}
+  RUN_NOTEBOOK_TESTS: ${{ github.event.inputs.run_notebook_tests || 'true' }}
+
+jobs:
+  # =============================================================================
+  # STAGE 1: Build DACPACs from DEV Warehouse
+  # =============================================================================
+  build-dacpacs:
+    name: Build DACPACs
+    runs-on: ubuntu-22.04
+    if: ${{ github.event.inputs.deploy_dacpacs != 'false' }}
+    
+    environment: development
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.x'
+
+      - name: Install SqlPackage
+        run: dotnet tool install -g microsoft.sqlpackage
+
+      - name: OIDC Login to Azure (DEV)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+          tenant-id: ${{ secrets.TENANT_ID }}
+          subscription-id: ${{ secrets.SUBSCRIPTION_ID }}
+          enable-AzPSSession: true
+
+      - name: Extract DACPAC Files
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Extract-DacpacFiles.ps1 `
+              -WorkspaceId "${{ vars.WORKSPACE_ID }}" `
+              -OutputPath "./Dacpacs"
+
+      - name: Upload DACPAC Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dacpacs
+          path: ./Dacpacs/
+          retention-days: 5
+
+  # =============================================================================
+  # STAGE 2: Deploy to QA
+  # =============================================================================
+  deploy-to-qa:
+    name: Deploy to QA
+    needs: build-dacpacs
+    if: |
+      !cancelled() && 
+      (needs.build-dacpacs.result == 'success' || needs.build-dacpacs.result == 'skipped') &&
+      github.event.inputs.deploy_to_qa != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_release.yml
+    with:
+      environment: qa
+      deploy_dacpacs: ${{ github.event.inputs.deploy_dacpacs != 'false' }}
+      deploy_workspace: ${{ github.event.inputs.deploy_workspace_artifacts != 'false' }}
+      deploy_metadata: ${{ github.event.inputs.deploy_metadata != 'false' }}
+      deploy_custom_notebooks: ${{ github.event.inputs.deploy_custom_notebooks != 'false' }}
+      run_post_deploy_procs: ${{ github.event.inputs.run_post_deploy_procs != 'false' }}
+    secrets: inherit
+
+  # =============================================================================
+  # STAGE 3: Run QA Tests (Parallel)
+  # =============================================================================
+  # All three test jobs run in parallel after QA deployment
+  
+  test-qa-stored-procedures:
+    name: QA - Stored Procedure Tests
+    needs: deploy-to-qa
+    if: |
+      !cancelled() && 
+      (needs.deploy-to-qa.result == 'success' || needs.deploy-to-qa.result == 'skipped') &&
+      github.event.inputs.run_stored_procedure_tests != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_test_stored_procedures.yml
+    with:
+      environment: qa
+    secrets: inherit
+
+  test-qa-pipelines:
+    name: QA - Pipeline Integration Tests
+    needs: deploy-to-qa
+    if: |
+      !cancelled() && 
+      (needs.deploy-to-qa.result == 'success' || needs.deploy-to-qa.result == 'skipped') &&
+      github.event.inputs.run_pipeline_tests != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_test_pipelines.yml
+    with:
+      environment: qa
+    secrets: inherit
+
+  test-qa-notebooks:
+    name: QA - Notebook Integration Tests
+    needs: deploy-to-qa
+    if: |
+      !cancelled() && 
+      (needs.deploy-to-qa.result == 'success' || needs.deploy-to-qa.result == 'skipped') &&
+      github.event.inputs.run_notebook_tests != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_test_notebooks.yml
+    with:
+      environment: qa
+    secrets: inherit
+
+  # =============================================================================
+  # STAGE 4: Deploy to PROD (after all QA tests pass)
+  # =============================================================================
+  deploy-to-prod:
+    name: Deploy to PROD
+    needs: [test-qa-stored-procedures, test-qa-pipelines, test-qa-notebooks]
+    if: |
+      !cancelled() && 
+      (needs.test-qa-stored-procedures.result == 'success' || needs.test-qa-stored-procedures.result == 'skipped') &&
+      (needs.test-qa-pipelines.result == 'success' || needs.test-qa-pipelines.result == 'skipped') &&
+      (needs.test-qa-notebooks.result == 'success' || needs.test-qa-notebooks.result == 'skipped') &&
+      github.event.inputs.deploy_to_prod != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_release.yml
+    with:
+      environment: production
+      deploy_dacpacs: ${{ github.event.inputs.deploy_dacpacs != 'false' }}
+      deploy_workspace: ${{ github.event.inputs.deploy_workspace_artifacts != 'false' }}
+      deploy_metadata: ${{ github.event.inputs.deploy_metadata != 'false' }}
+      deploy_custom_notebooks: ${{ github.event.inputs.deploy_custom_notebooks != 'false' }}
+      run_post_deploy_procs: ${{ github.event.inputs.run_post_deploy_procs != 'false' }}
+    secrets: inherit
+
+  # NOTE: Integration tests are intentionally NOT run against PROD.
+  # They write test data (negative Table_IDs, test files, Delta tables) into the
+  # target environment and consume production capacity. QA tests validate the code;
+  # for PROD, use post-deployment smoke tests and monitoring instead.

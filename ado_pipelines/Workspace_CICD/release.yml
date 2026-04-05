@@ -1,0 +1,203 @@
+parameters:
+- name: ENVIRONMENT
+  type: string
+- name: SERVICE_CONNECTION_NAME
+  type: string
+- name: DEV_WORKSPACE_ID
+  type: string
+- name: WORKSPACE_ID
+  type: string
+- name: WORKSPACE_GIT_FOLDER_NAME
+  type: string
+- name: DEPLOY_DACPACS
+  type: boolean
+  default: true
+- name: DEPLOY_WORKSPACE
+  type: boolean
+  default: true
+- name: DEPLOY_METADATA
+  type: boolean
+  default: true
+- name: DEPLOY_CUSTOM_NOTEBOOKS
+  type: boolean
+  default: true
+- name: RUN_POST_DEPLOY_PROCS
+  type: boolean
+  default: true
+
+steps:
+- checkout: self
+  fetchDepth: 0  # Full history needed for accurate git log timestamps
+
+# Uncomment if using self hosted runner
+#- task: Bash@3
+#  inputs:
+#    targetType: 'inline'
+#    script: |
+#      sudo apt-get update -y
+#      # Azure CLI
+#      curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+#
+#      ### Powershell
+#      # Install pre-requisite packages.
+#      sudo apt-get install -y wget
+#
+#      # Download the PowerShell package file
+#      wget https://github.com/PowerShell/PowerShell/releases/download/v7.4.2/powershell_7.4.2-1.deb_amd64.deb
+#
+#      ###################################
+#      # Install the PowerShell package
+#      sudo dpkg -i powershell_7.4.2-1.deb_amd64.deb
+#
+#      # Resolve missing dependencies and finish the install (if necessary)
+#      sudo apt-get install -f
+#
+#      # Delete the downloaded package file
+#      rm powershell_7.4.2-1.deb_amd64.deb
+#
+#      Install-Module -Name SqlServer -Force 
+#  displayName: 'Install Software'
+
+- task: UsePythonVersion@0
+  inputs:
+    versionSpec: '3.12'
+    addToPath: true
+
+- script: |
+    pip install fabric-cicd
+  displayName: 'Install fabric-cicd'
+  condition: and(succeeded(), eq(${{ parameters.DEPLOY_WORKSPACE }}, true))
+
+- task: UseDotNet@2
+  inputs:
+    packageType: 'sdk'
+    version: '8.x'
+    installationPath: $(Agent.ToolsDirectory)/dotnet
+
+- script: |
+    dotnet tool install -g microsoft.sqlpackage
+  displayName: 'Install SqlPackage'
+  condition: and(succeeded(), eq('${{ parameters.DEPLOY_DACPACS }}', 'true'))
+
+- task: DownloadPipelineArtifact@2
+  displayName: Download Dacpacs
+  condition: and(succeeded(), eq('${{ parameters.DEPLOY_DACPACS }}', 'true'))
+  inputs:
+    artifact: Dacpacs
+    path: ./Dacpacs/
+
+# =====================================================================================
+# PRE-DEPLOYMENT VALIDATION: Validate all metadata SQL files before deployment
+# The validator auto-discovers metadata notebooks in the metadata/ folder
+# Exits with code 1 only on errors — warnings do NOT block deployment
+# =====================================================================================
+- task: PowerShell@2
+  name: ValidateMetadata
+  displayName: Validate Metadata SQL Files
+  condition: and(succeeded(), eq('${{ parameters.DEPLOY_METADATA }}', 'true'))
+  inputs:
+    filePath: '$(Build.SourcesDirectory)/automation_scripts/Validate-MetadataRecords.ps1'
+    arguments: >-
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+      -Environment "${{ parameters.ENVIRONMENT }}"
+    pwsh: true
+
+# =====================================================================================
+# DEPLOY WORKSPACE ARTIFACTS & REPLACE ENVIRONMENT-SPECIFIC IDs
+# Always runs to ensure ID replacements happen and mappings are exported.
+# When DEPLOY_WORKSPACE is false, only ID replacements run (Phases 1-4 are skipped).
+# When DEPLOY_WORKSPACE is true, full deployment + ID replacements run:
+#   - Phase 1: Database artifacts (Lakehouse, Warehouse, Eventhouse, MirroredDatabase)
+#   - ID Replacements: Lakehouse IDs, SQL Endpoint IDs, Warehouse IDs, Connection Strings
+#   - Phase 2: Notebooks (deployed before Variable Library to get their IDs)
+#   - Phase 3: DACPAC deployment to Fabric Warehouse
+#   - Notebook ID Replacement: Update Variable Library with target notebook IDs
+#   - Phase 4: Remaining artifacts (DataPipeline, VariableLibrary, Reports, etc.)
+# =====================================================================================
+- task: AzureCLI@2
+  name: workspace_cicd
+  displayName: Deploy Workspace Artifacts and Replace IDs
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    scriptType: pscore
+    scriptLocation: scriptPath
+    scriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-WorkspaceArtifacts-And-ReplaceIds.ps1'
+    arguments: >-
+      -DevWorkspaceId "${{ parameters.DEV_WORKSPACE_ID }}"
+      -TargetWorkspaceId "${{ parameters.WORKSPACE_ID }}"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -Environment "${{ parameters.ENVIRONMENT }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+      -DeployDacpacs $${{ parameters.DEPLOY_DACPACS }}
+      -DeployWorkspace $${{ parameters.DEPLOY_WORKSPACE }}
+      -ExportMappingsPath "$(Build.ArtifactStagingDirectory)/id-mappings/mappings.json"
+
+- task: PublishPipelineArtifact@1
+  displayName: Publish ID Mappings
+  inputs:
+    targetPath: $(Build.ArtifactStagingDirectory)/id-mappings/
+    artifactName: id-mappings-${{ parameters.ENVIRONMENT }}
+
+# =====================================================================================
+# DEPLOY METADATA SQL RECORDS
+# Executes metadata SQL files against the Fabric warehouse:
+#   - Discovers metadata notebooks from Git
+#   - Compares Git timestamps with database records to find changed files
+#   - Executes SQL scripts for new/modified metadata files
+#   - Updates the dbo.Metadata_Files tracking table
+# =====================================================================================
+- task: AzurePowerShell@5
+  name: DeployMetadataTableRecords
+  displayName: Deploy Metadata Table Records
+  condition: and(succeeded(), eq('${{ parameters.DEPLOY_METADATA }}', 'true'))
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-MetadataRecords.ps1'
+    ScriptArguments: >-
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+      -Environment "${{ parameters.ENVIRONMENT }}"
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true
+
+# =====================================================================================
+# DEPLOY CUSTOM FUNCTION NOTEBOOKS
+# Deploys custom function notebooks referenced in metadata to
+# lakehouse Files/custom_functions/ for fast production loading via run_cell
+# =====================================================================================
+- task: AzurePowerShell@5
+  name: DeployCustomNotebooks
+  displayName: Deploy Custom Notebooks
+  condition: and(succeeded(), eq('${{ parameters.DEPLOY_CUSTOM_NOTEBOOKS }}', 'true'))
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Deploy-CustomNotebooks.ps1'
+    ScriptArguments: >-
+      -TargetWorkspaceId "${{ parameters.WORKSPACE_ID }}"
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true
+
+# =====================================================================================
+# RUN POST-DEPLOYMENT STORED PROCEDURES
+# Executes idempotent stored procedures that initialise reference data
+# (e.g., Create_Date_Dimension). Each SP checks whether data already exists
+# and skips execution when the target table is already populated.
+# =====================================================================================
+- task: AzurePowerShell@5
+  name: RunPostDeployProcs
+  displayName: Run Post-Deployment Stored Procedures
+  condition: and(succeeded(), eq('${{ parameters.RUN_POST_DEPLOY_PROCS }}', 'true'))
+  inputs:
+    azureSubscription: '${{ parameters.SERVICE_CONNECTION_NAME }}'
+    ScriptType: FilePath
+    ScriptPath: '$(Build.SourcesDirectory)/automation_scripts/Run-PostDeploymentStoredProcedures.ps1'
+    ScriptArguments: >-
+      -GitFolderName "${{ parameters.WORKSPACE_GIT_FOLDER_NAME }}"
+      -SourceDirectory "$(Build.SourcesDirectory)"
+    azurePowerShellVersion: 'LatestVersion'
+    pwsh: true

@@ -1,0 +1,222 @@
+# Workspace CI/CD: DEV Release
+# Converted from ADO Pipeline: ado_pipelines/Workspace_CICD/orchestration_release_dev.yml
+#
+# This workflow deploys workspace artifacts and metadata to the DEV workspace
+# when changes are pushed to the development branch. Uses fabric-cicd for
+# deployment with -SkipIdReplacement since source and target are the same
+# DEV workspace (no ID translation needed).
+#
+# Triggered on: development branch, workspace content changes
+
+name: workspace-cicd-dev-release
+
+on:
+  push:
+    branches:
+      - development
+    paths:
+      # TODO: Replace 'YourWorkspaceFolderName' with your actual workspace Git folder name
+      - 'YourWorkspaceFolderName/**'
+
+  # Allow manual trigger with configurable options
+  workflow_dispatch:
+    inputs:
+      deploy_workspace:
+        description: 'Deploy workspace artifacts via fabric-cicd'
+        required: true
+        default: true
+        type: boolean
+      deploy_metadata:
+        description: 'Deploy metadata SQL records'
+        required: true
+        default: true
+        type: boolean
+      deploy_custom_notebooks:
+        description: 'Deploy custom function notebooks'
+        required: true
+        default: true
+        type: boolean
+      run_post_deploy_procs:
+        description: 'Run post-deployment stored procedures'
+        required: true
+        default: true
+        type: boolean
+      run_stored_procedure_tests:
+        description: 'Run Stored Procedure Tests'
+        required: true
+        default: true
+        type: boolean
+      run_pipeline_tests:
+        description: 'Run Pipeline Integration Tests'
+        required: true
+        default: true
+        type: boolean
+      run_notebook_tests:
+        description: 'Run Notebook Integration Tests'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  DEPLOY_WORKSPACE: ${{ github.event.inputs.deploy_workspace || 'true' }}
+  DEPLOY_METADATA: ${{ github.event.inputs.deploy_metadata || 'true' }}
+  DEPLOY_CUSTOM_NOTEBOOKS: ${{ github.event.inputs.deploy_custom_notebooks || 'true' }}
+  RUN_POST_DEPLOY_PROCS: ${{ github.event.inputs.run_post_deploy_procs || 'true' }}
+  RUN_STORED_PROCEDURE_TESTS: ${{ github.event.inputs.run_stored_procedure_tests || 'true' }}
+  RUN_PIPELINE_TESTS: ${{ github.event.inputs.run_pipeline_tests || 'true' }}
+  RUN_NOTEBOOK_TESTS: ${{ github.event.inputs.run_notebook_tests || 'true' }}
+
+jobs:
+  deploy-to-dev:
+    name: Deploy to DEV
+    runs-on: ubuntu-22.04
+    
+    environment: 
+      name: development
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history needed for accurate git log timestamps
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install fabric-cicd
+        if: ${{ env.DEPLOY_WORKSPACE == 'true' }}
+        run: pip install fabric-cicd
+
+      - name: OIDC Login to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.SERVICE_PRINCIPAL_CLIENT_ID }}
+          tenant-id: ${{ secrets.TENANT_ID }}
+          subscription-id: ${{ secrets.SUBSCRIPTION_ID }}
+          enable-AzPSSession: true
+
+      # =========================================================================
+      # PRE-DEPLOYMENT VALIDATION: Validate all metadata SQL files
+      # Exits with code 1 only on errors — warnings do NOT block deployment
+      # =========================================================================
+      - name: Validate Metadata SQL Files
+        if: ${{ env.DEPLOY_METADATA == 'true' }}
+        shell: pwsh
+        run: |
+          ./automation_scripts/Validate-MetadataRecords.ps1 `
+            -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+            -SourceDirectory "${{ github.workspace }}" `
+            -Environment "DEV"
+
+      # =========================================================================
+      # DEPLOY WORKSPACE ARTIFACTS (fabric-cicd)
+      # Deploys to DEV workspace — SkipIdReplacement since source == target
+      # No DACPAC deployment (DACPACs are extracted FROM DEV, not deployed TO it)
+      # =========================================================================
+      - name: Deploy Workspace Artifacts
+        if: ${{ env.DEPLOY_WORKSPACE == 'true' }}
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Deploy-WorkspaceArtifacts-And-ReplaceIds.ps1 `
+              -DevWorkspaceId "${{ vars.WORKSPACE_ID }}" `
+              -TargetWorkspaceId "${{ vars.WORKSPACE_ID }}" `
+              -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+              -Environment "DEV" `
+              -SourceDirectory "${{ github.workspace }}" `
+              -DeployDacpacs $false `
+              -DeployWorkspace $true `
+              -SkipIdReplacement
+
+      # =========================================================================
+      # DEPLOY METADATA SQL RECORDS
+      # Executes metadata SQL files against the Fabric warehouse
+      # =========================================================================
+      - name: Deploy Metadata Table Records
+        if: ${{ env.DEPLOY_METADATA == 'true' }}
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Deploy-MetadataRecords.ps1 `
+              -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+              -SourceDirectory "${{ github.workspace }}" `
+              -Environment "DEV"
+
+      # =========================================================================
+      # DEPLOY CUSTOM FUNCTION NOTEBOOKS
+      # Deploys custom function notebooks referenced in metadata to
+      # lakehouse Files/custom_functions/ for fast production loading via run_cell
+      # =========================================================================
+      - name: Deploy Custom Notebooks
+        if: ${{ env.DEPLOY_CUSTOM_NOTEBOOKS == 'true' }}
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Deploy-CustomNotebooks.ps1 `
+              -TargetWorkspaceId "${{ vars.WORKSPACE_ID }}" `
+              -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+              -SourceDirectory "${{ github.workspace }}"
+
+      # =========================================================================
+      # RUN POST-DEPLOYMENT STORED PROCEDURES
+      # Executes idempotent stored procedures that initialise reference data
+      # (e.g., Create_Date_Dimension). Each SP checks whether data already
+      # exists and skips execution when the target table is already populated.
+      # =========================================================================
+      - name: Run Post-Deployment Stored Procedures
+        if: ${{ env.RUN_POST_DEPLOY_PROCS == 'true' }}
+        uses: azure/powershell@v2
+        with:
+          azPSVersion: "latest"
+          inlineScript: |
+            ./automation_scripts/Run-PostDeploymentStoredProcedures.ps1 `
+              -GitFolderName "${{ vars.WORKSPACE_GIT_FOLDER_NAME }}" `
+              -SourceDirectory "${{ github.workspace }}"
+
+  # =============================================================================
+  # STAGE 2: Run DEV Tests (Parallel)
+  # =============================================================================
+  # All three test jobs run in parallel after DEV deployment.
+  # ID replacements are skipped since source == target (same DEV workspace).
+
+  test-dev-stored-procedures:
+    name: DEV - Stored Procedure Tests
+    needs: deploy-to-dev
+    if: github.event.inputs.run_stored_procedure_tests != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_test_stored_procedures.yml
+    with:
+      environment: development
+      skip_id_replacements: true
+    secrets: inherit
+
+  test-dev-pipelines:
+    name: DEV - Pipeline Integration Tests
+    needs: deploy-to-dev
+    if: github.event.inputs.run_pipeline_tests != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_test_pipelines.yml
+    with:
+      environment: development
+      skip_id_replacements: true
+    secrets: inherit
+
+  test-dev-notebooks:
+    name: DEV - Notebook Integration Tests
+    needs: deploy-to-dev
+    if: github.event.inputs.run_notebook_tests != 'false'
+    
+    uses: ./.github/workflows/workspace_cicd_test_notebooks.yml
+    with:
+      environment: development
+      skip_id_replacements: true
+    secrets: inherit
